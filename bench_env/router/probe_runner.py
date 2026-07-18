@@ -192,20 +192,73 @@ def _task_id(row: dict[str, Any]) -> str | None:
     return row.get("task_id") or row.get("id") or row.get("instance_id")
 
 
-def build_manifest(results_root: str, traj_root: str, arms: list[str]) -> dict[str, list[ArmOutcome]]:
-    """Join each arm's results.jsonl with its trajectory dir.
+def _safe_name(task: str) -> str:
+    """Slug used by guiclaw's TrajectoryRecorder for the run directory — must
+    match :func:`bench_env.agent.guiclaw_agent._safe_name` exactly. CJK stays
+    (``str.isalnum`` is True for it); every other char becomes ``_``; capped at
+    60 chars."""
+    return "".join(c if c.isalnum() else "_" for c in (task or ""))[:60] or "task"
 
-    ASSUMPTION TO CONFIRM: a task's traj.json lives at
-    ``{traj_root}/{arm}/{safe_task}/attempt_01/traj.json`` (or ``**/traj.json``),
-    where ``safe_task`` derives from the instruction via guiclaw's recorder. We
-    locate it by matching the ``task_id``/instruction rather than hard-coding the
-    slug; if the layout differs, adjust :func:`_resolve_traj` only.
-    """
+
+def _instruction_candidates(row: dict[str, Any]) -> list[str]:
+    """Every plausible instruction string on a results row (the traj dir slug is
+    derived from the instruction the agent received)."""
+    out: list[str] = []
+    for k in ("instruction", "objective", "task", "goal", "query", "prompt",
+              "task_instruction", "description", "task_desc"):
+        v = row.get(k)
+        if isinstance(v, str) and v.strip():
+            out.append(v)
+        elif isinstance(v, dict):
+            for kk in ("instruction", "objective", "text", "prompt", "desc"):
+                vv = v.get(kk)
+                if isinstance(vv, str) and vv.strip():
+                    out.append(vv)
+    return out
+
+
+def _build_slug_index(traj_root: str, arm: str) -> dict[str, str]:
+    """Map each trajectory dir's slug (its basename) to its traj.json path.
+
+    Layout (confirmed 2026-07-19): ``{traj_root}/{arm}/{instruction-slug}/
+    traj.json`` — traj.json at the run-dir root; screenshots under
+    ``{run-dir}/attempt_01/screenshots/`` (resolved relative to traj.json)."""
+    idx: dict[str, str] = {}
+    for d in glob.glob(f"{traj_root}/{arm}/*/"):
+        tj = os.path.join(d, "traj.json")
+        if os.path.exists(tj):
+            idx[os.path.basename(os.path.normpath(d))] = tj
+    return idx
+
+
+def _match_slug(idx: dict[str, str], instructions: list[str]) -> str | None:
+    """Find the traj.json whose slug matches any candidate instruction."""
+    for ins in instructions:
+        slug = _safe_name(ins)
+        if slug in idx:
+            return idx[slug]
+    # tolerate truncation / trailing-char drift with a prefix match
+    names = list(idx)
+    for ins in instructions:
+        slug = _safe_name(ins)
+        for n in names:
+            if n == slug or n.startswith(slug) or slug.startswith(n):
+                return idx[n]
+    return None
+
+
+def build_manifest(
+    results_root: str, traj_root: str, arms: list[str], *, debug: bool = False
+) -> dict[str, list[ArmOutcome]]:
+    """Join each arm's results.jsonl with its trajectory dir via the instruction
+    slug (traj dirs are named ``_safe_name(instruction)``, not by ``task_id``)."""
     manifest: dict[str, list[ArmOutcome]] = {}
     for arm in arms:
         rj = _latest(f"{results_root}/{arm}/*/results.jsonl")
         if not rj:
             continue
+        slug_index = _build_slug_index(traj_root, arm)
+        unmatched = 0
         for line in open(rj, encoding="utf-8"):
             line = line.strip()
             if not line:
@@ -215,25 +268,24 @@ def build_manifest(results_root: str, traj_root: str, arms: list[str]) -> dict[s
             if not tid:
                 continue
             steps = (row.get("execution") or {}).get("steps") or 0
-            traj = _resolve_traj(traj_root, arm, tid, row)
+            instrs = _instruction_candidates(row)
+            traj = _match_slug(slug_index, instrs) if instrs else None
+            if traj is None:
+                unmatched += 1
+                if debug and unmatched <= 3:
+                    print(f"[join-miss {arm}] task={tid} "
+                          f"row_keys={sorted(row)} "
+                          f"instr_candidates={instrs[:1]} "
+                          f"computed_slug={_safe_name(instrs[0]) if instrs else None!r} "
+                          f"sample_dirs={list(slug_index)[:3]}")
             manifest.setdefault(tid, []).append(
                 ArmOutcome(arm=arm, success=bool(row.get("is_success")),
                            n_steps=int(steps), traj_path=traj)
             )
+        if unmatched:
+            print(f"[build_manifest] arm={arm}: {unmatched} rows had no traj.json "
+                  f"({len(slug_index)} traj dirs indexed)")
     return manifest
-
-
-def _resolve_traj(traj_root: str, arm: str, task_id: str, row: dict[str, Any]) -> str | None:
-    """Best-effort locate a task's traj.json. Confirm/adjust for the real layout."""
-    # 1) direct by task_id slug
-    for cand in (
-        f"{traj_root}/{arm}/{task_id}/**/traj.json",
-        f"{traj_root}/{arm}/*{task_id}*/**/traj.json",
-    ):
-        hit = _latest(cand)
-        if hit:
-            return hit
-    return None
 
 
 # --------------------------------------------------------------------------
@@ -246,7 +298,7 @@ def run(args: argparse.Namespace) -> None:
     loop = asyncio.new_event_loop()
     summarizer_provider = providers["s1_fast"]  # cheapest arm generates the summary
 
-    manifest = build_manifest(args.results_root, args.traj_root, arms)
+    manifest = build_manifest(args.results_root, args.traj_root, arms, debug=args.debug)
     task_ids = sorted(manifest)
     if args.limit:
         task_ids = task_ids[: args.limit]
@@ -313,7 +365,10 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--tau", type=int, default=40)
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--log-prompts", action="store_true", help="store full prompt text per step (audit)")
+    ap.add_argument("--no-log-prompts", dest="log_prompts", action="store_false",
+                    help="do NOT store full prompt text per step (default: store it for audit)")
+    ap.add_argument("--debug", action="store_true", help="print join diagnostics for unmatched tasks")
+    ap.set_defaults(log_prompts=True)
     run(ap.parse_args())
 
 
