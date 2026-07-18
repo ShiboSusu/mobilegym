@@ -1,0 +1,321 @@
+"""Cluster-side runner that wires the Method A probe to real model endpoints.
+
+This is the only router module with heavy dependencies (guiclaw, openai, PIL,
+:class:`SingleModelProvider`); it is meant to run on the cluster venv, not
+locally. It fills the four injected seams of
+:func:`bench_env.router.probe.probe_trajectory`:
+
+* ``propose``       — call an arm endpoint with the compact prompt, parse the
+  model's action, normalize it exactly like a real episode.
+* ``summarize``     — call s1_fast@temp0 to update the rolling summary.
+* ``load_screenshot`` — read a PNG into a base64 data URL.
+* ``to_mobilegym``  — ``guiclaw.parse_action`` + ``guiclaw_to_mobilegym`` at the
+  screenshot's real pixel dims, so reference and proposal land in the *same*
+  normalized space and are comparable.
+
+Comparability rule: both the reference action (stored guiclaw-native in
+traj.json) and every arm's proposal go through the identical parse+normalize
+path at the same screen dimensions. Matching then only reflects genuine action
+differences, not coordinate-space skew.
+
+Usage (per arm endpoints resolved from the same env vars as the bench adapter):
+
+    python -m bench_env.router.probe_runner \
+        --results-root runs_arms_v2 --traj-root traj_arms_v2 \
+        --split test --out router_labels_test.jsonl [--limit N]
+
+The (task_id -> per-arm traj.json) join is built by :func:`build_manifest`; its
+directory-naming assumption is the one thing to confirm against the cluster
+layout before a full run (see the function docstring).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import glob
+import io
+import json
+import os
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from bench_env.agent.guiclaw_action_map import guiclaw_to_mobilegym
+from bench_env.agent.guiclaw_agent import MOBILEGYM_POLICY
+from bench_env.agent.guiclaw_providers import SingleModelProvider
+from bench_env.router import ARM_COST_ORDER
+from bench_env.router.compact_prompt import RollingSummary
+from bench_env.router.probe import Proposal, probe_trajectory, summarize_labels
+from bench_env.router.traj_io import ArmOutcome, load_trajectory, select_reference
+
+# arm name -> (actor, think)
+ARM_CONFIG = {
+    "s1_fast": ("s1", False),
+    "s1_slow": ("s1", True),
+    "s2_fast": ("s2", False),
+    "s2_slow": ("s2", True),
+}
+
+
+# --------------------------------------------------------------------------
+# providers
+# --------------------------------------------------------------------------
+
+def build_providers(arms: list[str]) -> dict[str, SingleModelProvider]:
+    """One :class:`SingleModelProvider` per arm, from the OPENGUI_* env vars
+    (same resolution as :meth:`GuiclawAgent._build_provider`)."""
+    providers: dict[str, SingleModelProvider] = {}
+    for arm in arms:
+        actor, think = ARM_CONFIG[arm]
+        prefix = "OPENGUI_S2" if actor == "s2" else "OPENGUI_S1"
+        providers[arm] = SingleModelProvider(
+            base_url=os.environ[f"{prefix}_BASE_URL"],
+            model=os.environ[f"{prefix}_MODEL"],
+            api_key=os.environ.get("OPENGUI_API_KEY"),
+            actor=actor,
+            think=think,
+            temperature=0.0,
+        )
+    return providers
+
+
+# --------------------------------------------------------------------------
+# seams
+# --------------------------------------------------------------------------
+
+def load_screenshot_data_url(path: str) -> str:
+    data = Path(path).read_bytes()
+    b64 = base64.b64encode(data).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def screenshot_dims(path: str) -> tuple[int, int]:
+    from PIL import Image
+    with Image.open(path) as im:
+        return im.size  # (w, h)
+
+
+def make_to_mobilegym():
+    """Return a ``to_mobilegym(action_dict, w, h)`` using guiclaw's own parser,
+    so reference + proposals normalize identically to a real episode."""
+    from guiclaw.action import parse_action
+
+    def to_mg(action_dict: dict[str, Any], w: int | None, h: int | None):
+        gc = parse_action(action_dict)
+        return guiclaw_to_mobilegym(gc, screen_width=w, screen_height=h)
+
+    return to_mg
+
+
+def _extract_action_dict(content: str, tool_calls: Any) -> dict[str, Any]:
+    """Recover an action dict from a model response: prefer a tool call, else
+    the first JSON object embedded in the text."""
+    if tool_calls:
+        tc = tool_calls[0]
+        args = getattr(tc, "arguments", None)
+        if isinstance(args, dict):
+            # tool name may carry the action_type when arguments omit it
+            args.setdefault("action_type", getattr(tc, "name", None))
+            return args
+    import json_repair
+    s = content or ""
+    start = s.find("{")
+    end = s.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        obj = json_repair.loads(s[start : end + 1])
+        if isinstance(obj, dict):
+            return obj
+    return {}
+
+
+def make_propose(providers: dict[str, SingleModelProvider], loop, sw: int, sh: int):
+    """Build the ``propose(arm, messages) -> Proposal`` seam. Coordinates are
+    normalized at the real screen dims so proposals share the reference space."""
+    to_mg = make_to_mobilegym()
+
+    def propose(arm: str, messages: list[dict[str, Any]]) -> Proposal:
+        provider = providers[arm]
+        try:
+            resp = loop.run_until_complete(provider.chat(messages))
+        except Exception as exc:  # network / timeout / API error
+            return Proposal(arm, None, error=f"chat_error: {exc}")
+        raw = _extract_action_dict(resp.content, resp.tool_calls)
+        usage = resp.usage or {}
+        pt = int(usage.get("prompt_tokens", 0) or 0)
+        ct = int(usage.get("completion_tokens", 0) or 0)
+        if not raw:
+            return Proposal(arm, None, raw_action={}, prompt_tokens=pt, completion_tokens=ct,
+                            latency_s=resp.latency_s, error="unparseable_action")
+        try:
+            action = to_mg(raw, sw, sh)
+        except Exception as exc:
+            return Proposal(arm, None, raw_action=raw, prompt_tokens=pt, completion_tokens=ct,
+                            latency_s=resp.latency_s, error=f"map_error: {exc}")
+        return Proposal(arm, action, raw_action=raw, prompt_tokens=pt,
+                        completion_tokens=ct, latency_s=resp.latency_s)
+
+    return propose
+
+
+def make_summarize(provider: SingleModelProvider, loop):
+    """Summary-update seam via s1_fast@temp0, parsing the JSON reply to a dict."""
+    import json_repair
+
+    def summarize(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        try:
+            resp = loop.run_until_complete(provider.chat(messages))
+        except Exception:
+            return {}
+        s = resp.content or ""
+        start, end = s.find("{"), s.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            obj = json_repair.loads(s[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        return {}
+
+    return summarize
+
+
+# --------------------------------------------------------------------------
+# manifest: (task_id -> per-arm outcome + traj path)
+# --------------------------------------------------------------------------
+
+def _latest(pattern: str) -> str | None:
+    hits = sorted(glob.glob(pattern))
+    return hits[-1] if hits else None
+
+
+def _task_id(row: dict[str, Any]) -> str | None:
+    return row.get("task_id") or row.get("id") or row.get("instance_id")
+
+
+def build_manifest(results_root: str, traj_root: str, arms: list[str]) -> dict[str, list[ArmOutcome]]:
+    """Join each arm's results.jsonl with its trajectory dir.
+
+    ASSUMPTION TO CONFIRM: a task's traj.json lives at
+    ``{traj_root}/{arm}/{safe_task}/attempt_01/traj.json`` (or ``**/traj.json``),
+    where ``safe_task`` derives from the instruction via guiclaw's recorder. We
+    locate it by matching the ``task_id``/instruction rather than hard-coding the
+    slug; if the layout differs, adjust :func:`_resolve_traj` only.
+    """
+    manifest: dict[str, list[ArmOutcome]] = {}
+    for arm in arms:
+        rj = _latest(f"{results_root}/{arm}/*/results.jsonl")
+        if not rj:
+            continue
+        for line in open(rj, encoding="utf-8"):
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            tid = _task_id(row)
+            if not tid:
+                continue
+            steps = (row.get("execution") or {}).get("steps") or 0
+            traj = _resolve_traj(traj_root, arm, tid, row)
+            manifest.setdefault(tid, []).append(
+                ArmOutcome(arm=arm, success=bool(row.get("is_success")),
+                           n_steps=int(steps), traj_path=traj)
+            )
+    return manifest
+
+
+def _resolve_traj(traj_root: str, arm: str, task_id: str, row: dict[str, Any]) -> str | None:
+    """Best-effort locate a task's traj.json. Confirm/adjust for the real layout."""
+    # 1) direct by task_id slug
+    for cand in (
+        f"{traj_root}/{arm}/{task_id}/**/traj.json",
+        f"{traj_root}/{arm}/*{task_id}*/**/traj.json",
+    ):
+        hit = _latest(cand)
+        if hit:
+            return hit
+    return None
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def run(args: argparse.Namespace) -> None:
+    arms = list(ARM_COST_ORDER)
+    providers = build_providers(arms)
+    loop = asyncio.new_event_loop()
+    summarizer_provider = providers["s1_fast"]  # cheapest arm generates the summary
+
+    manifest = build_manifest(args.results_root, args.traj_root, arms)
+    task_ids = sorted(manifest)
+    if args.limit:
+        task_ids = task_ids[: args.limit]
+
+    n_ref = n_none = 0
+    with open(args.out, "w", encoding="utf-8") as out:
+        for tid in task_ids:
+            ref_arm = select_reference(manifest[tid])
+            if ref_arm is None:
+                n_none += 1
+                continue
+            n_ref += 1
+            ref = load_trajectory(ref_arm.traj_path, source_arm=ref_arm.arm)
+            if not ref.steps:
+                continue
+            sw, sh = screenshot_dims(ref.steps[0].screenshot_path)
+            propose = make_propose(providers, loop, sw, sh)
+            summarize = make_summarize(summarizer_provider, loop)
+            labels = probe_trajectory(
+                ref, arms,
+                propose=propose, summarize=summarize,
+                load_screenshot=load_screenshot_data_url,
+                to_mobilegym=make_to_mobilegym(),
+                policy=MOBILEGYM_POLICY, tau=args.tau,
+                screen_wh=(sw, sh),
+            )
+            record = {
+                "task_id": tid,
+                "reference_arm": ref_arm.arm,
+                "reference_steps": len(ref),
+                "audit": summarize_labels(labels),
+                "steps": [
+                    {
+                        "index": lb.index,
+                        "reference_action": lb.reference_action,
+                        "reference_app": lb.reference_app,
+                        "target_arm": lb.target_arm,
+                        "forced_fallback": lb.forced_fallback,
+                        "verdicts": [asdict(v) for v in lb.verdicts],
+                        "prompt_text": lb.prompt_text if args.log_prompts else None,
+                    }
+                    for lb in labels
+                ],
+            }
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+            out.flush()
+            print(f"[{n_ref}] {tid} ref={ref_arm.arm}({len(ref)} steps) "
+                  f"targets={record['audit']['target_distribution']}")
+
+    for p in providers.values():
+        try:
+            loop.run_until_complete(p.aclose())
+        except Exception:
+            pass
+    loop.close()
+    print(f"DONE refs={n_ref} no_reference(NONE)={n_none} -> {args.out}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Method A per-step router label probe")
+    ap.add_argument("--results-root", required=True, help="e.g. runs_arms_v2")
+    ap.add_argument("--traj-root", required=True, help="e.g. traj_arms_v2")
+    ap.add_argument("--split", default="test")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--tau", type=int, default=40)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--log-prompts", action="store_true", help="store full prompt text per step (audit)")
+    run(ap.parse_args())
+
+
+if __name__ == "__main__":
+    main()
