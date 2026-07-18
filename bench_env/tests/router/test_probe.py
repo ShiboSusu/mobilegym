@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from bench_env.env.base import Action, ActionType
-from bench_env.router.probe import probe_trajectory, summarize_labels
+from bench_env.router.probe import probe_trajectory, summarize_labels, Proposal
 from bench_env.router.traj_io import ReferenceTrajectory, ReferenceStep
 
 
@@ -20,36 +20,36 @@ def _ref(n):
 
 
 def _to_mg(action, w, h):
-    # trivial normalizer for tap dicts
     return Action(ActionType.CLICK, {"point": [int(action["x"]), int(action["y"])]})
+
+
+def _to_mg_fixed(action, w, h):
+    return Action(ActionType.CLICK, {"point": [100, 200]})
 
 
 def _loader(path):
     return f"data:image/png;base64,FAKE::{path}"
 
 
-def _summarize_recorder(calls):
-    def fn(messages):
-        calls.append(messages)
-        return {"current_state": "advanced"}
-    return fn
+def _batch(fn):
+    """Wrap a per-arm proposer into a propose_batch(arms, messages)."""
+    def propose_batch(arms, messages):
+        return {a: fn(a, messages) for a in arms}
+    return propose_batch
 
 
 def test_labels_pick_cheapest_can_do_arm():
     ref = _ref(3)
     arms = ["s1_fast", "s1_slow", "s2_fast", "s2_slow"]
 
-    def propose(arm, messages):
-        from bench_env.router.probe import Proposal
-        # s1_fast proposes the exact ref point (matches); others propose far away
+    def one(arm, messages):
         if arm == "s1_fast":
-            # recover ref point from the prompt's step index is awkward; just match
             return Proposal(arm, Action(ActionType.CLICK, {"point": [100, 200]}), {"action_type": "tap"})
         return Proposal(arm, Action(ActionType.CLICK, {"point": [900, 900]}), {"action_type": "tap"})
 
     labels = probe_trajectory(
-        ref, arms, propose=propose, summarize=lambda m: {},
-        load_screenshot=_loader, to_mobilegym=lambda a, w, h: Action(ActionType.CLICK, {"point": [100, 200]}),
+        ref, arms, propose_batch=_batch(one), summarize=lambda m: {},
+        load_screenshot=_loader, to_mobilegym=_to_mg_fixed,
     )
     assert labels[0].target_arm == "s1_fast"
     assert labels[0].forced_fallback is False
@@ -59,12 +59,11 @@ def test_forced_fallback_when_no_arm_matches():
     ref = _ref(2)
     arms = ["s1_fast", "s2_fast"]
 
-    def propose(arm, messages):
-        from bench_env.router.probe import Proposal
+    def one(arm, messages):
         return Proposal(arm, Action(ActionType.BACK, {}), {"action_type": "back"})
 
     labels = probe_trajectory(
-        ref, arms, propose=propose, summarize=lambda m: {},
+        ref, arms, propose_batch=_batch(one), summarize=lambda m: {},
         load_screenshot=_loader, to_mobilegym=_to_mg,
     )
     assert all(lb.target_arm == "s2_slow" for lb in labels)
@@ -76,12 +75,15 @@ def test_summarizer_called_for_steps_leaving_window():
     arms = ["s1_fast"]
     calls = []
 
-    def propose(arm, messages):
-        from bench_env.router.probe import Proposal
+    def one(arm, messages):
         return Proposal(arm, Action(ActionType.CLICK, {"point": [100, 200]}), {})
 
+    def summ(messages):
+        calls.append(messages)
+        return {"current_state": "advanced"}
+
     labels = probe_trajectory(
-        ref, arms, propose=propose, summarize=_summarize_recorder(calls),
+        ref, arms, propose_batch=_batch(one), summarize=summ,
         load_screenshot=_loader, to_mobilegym=_to_mg,
     )
     assert len(labels) == 5
@@ -91,12 +93,11 @@ def test_summarizer_called_for_steps_leaving_window():
 def test_prompt_text_recorded_for_audit():
     ref = _ref(1)
 
-    def propose(arm, messages):
-        from bench_env.router.probe import Proposal
+    def one(arm, messages):
         return Proposal(arm, Action(ActionType.CLICK, {"point": [100, 200]}), {})
 
     labels = probe_trajectory(
-        ref, ["s1_fast"], propose=propose, summarize=lambda m: {},
+        ref, ["s1_fast"], propose_batch=_batch(one), summarize=lambda m: {},
         load_screenshot=_loader, to_mobilegym=_to_mg,
     )
     assert "Goal: goal" in labels[0].prompt_text
@@ -106,14 +107,13 @@ def test_summarize_labels_aggregation():
     ref = _ref(3)
     arms = ["s1_fast", "s2_slow"]
 
-    def propose(arm, messages):
-        from bench_env.router.probe import Proposal
+    def one(arm, messages):
         pt = [100, 200] if arm == "s1_fast" else [900, 900]
         return Proposal(arm, Action(ActionType.CLICK, {"point": pt}), {}, prompt_tokens=10, completion_tokens=5)
 
     labels = probe_trajectory(
-        ref, arms, propose=propose, summarize=lambda m: {},
-        load_screenshot=_loader, to_mobilegym=lambda a, w, h: Action(ActionType.CLICK, {"point": [100, 200]}),
+        ref, arms, propose_batch=_batch(one), summarize=lambda m: {},
+        load_screenshot=_loader, to_mobilegym=_to_mg_fixed,
     )
     agg = summarize_labels(labels)
     assert agg["n_steps"] == 3
@@ -127,13 +127,26 @@ def test_summarize_labels_aggregation():
 def test_propose_error_marks_arm_cannot_do():
     ref = _ref(1)
 
-    def propose(arm, messages):
-        from bench_env.router.probe import Proposal
+    def one(arm, messages):
         return Proposal(arm, None, error="timeout")
 
     labels = probe_trajectory(
-        ref, ["s1_fast"], propose=propose, summarize=lambda m: {},
+        ref, ["s1_fast"], propose_batch=_batch(one), summarize=lambda m: {},
         load_screenshot=_loader, to_mobilegym=_to_mg,
     )
     assert labels[0].target_arm == "s2_slow"      # fallback
     assert labels[0].verdicts[0].error == "timeout"
+
+
+def test_missing_arm_proposal_is_fallback_safe():
+    ref = _ref(1)
+
+    def propose_batch(arms, messages):
+        return {}                          # proposer returns nothing for any arm
+
+    labels = probe_trajectory(
+        ref, ["s1_fast", "s2_fast"], propose_batch=propose_batch, summarize=lambda m: {},
+        load_screenshot=_loader, to_mobilegym=_to_mg,
+    )
+    assert labels[0].target_arm == "s2_slow"
+    assert all(v.can_do is False for v in labels[0].verdicts)

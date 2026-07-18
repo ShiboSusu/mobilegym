@@ -78,7 +78,7 @@ class StepLabel:
     prompt_text: str                      # full compact-prompt text (audit)
 
 
-ProposeFn = Callable[[str, list[dict[str, Any]]], Proposal]
+ProposeBatchFn = Callable[[list[str], list[dict[str, Any]]], dict[str, "Proposal"]]
 SummarizeFn = Callable[[list[dict[str, Any]]], dict[str, Any]]
 ScreenshotLoader = Callable[[str], str]
 ToMobileGymFn = Callable[[dict[str, Any], int | None, int | None], Action]
@@ -99,7 +99,7 @@ def probe_trajectory(
     ref: ReferenceTrajectory,
     arms: list[str],
     *,
-    propose: ProposeFn,
+    propose_batch: ProposeBatchFn,
     summarize: SummarizeFn,
     load_screenshot: ScreenshotLoader,
     to_mobilegym: ToMobileGymFn,
@@ -110,8 +110,10 @@ def probe_trajectory(
     """Produce a per-step router label for every state of ``ref``.
 
     ``arms`` are the candidate arm names (subset/order of
-    :data:`ARM_COST_ORDER`). Coordinates are normalized with ``screen_wh`` when
-    given (guiclaw non-default profiles emit absolute pixels).
+    :data:`ARM_COST_ORDER`). ``propose_batch(arms, messages)`` queries all arms
+    for one state (concurrently in the runner) and returns ``{arm: Proposal}``.
+    Coordinates are normalized with ``screen_wh`` when given (guiclaw non-default
+    profiles emit absolute pixels).
     """
     sw, sh = screen_wh
     summary = RollingSummary()
@@ -134,10 +136,11 @@ def probe_trajectory(
         )
 
         ref_mg = _safe_to_mg(to_mobilegym, step.action, sw, sh)
+        proposals = propose_batch(arms, messages)
 
         verdicts: list[ArmVerdict] = []
         for arm in arms:
-            p = propose(arm, messages)
+            p = proposals.get(arm) or Proposal(arm, None, error="no_proposal")
             if p.action is None or ref_mg is None:
                 verdicts.append(ArmVerdict(
                     arm, False, p.error or "no action/ref", p.raw_action,

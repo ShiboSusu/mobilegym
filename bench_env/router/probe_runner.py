@@ -130,16 +130,22 @@ def _extract_action_dict(content: str, tool_calls: Any) -> dict[str, Any]:
     return {}
 
 
-def make_propose(providers: dict[str, SingleModelProvider], loop, sw: int, sh: int):
-    """Build the ``propose(arm, messages) -> Proposal`` seam. Coordinates are
-    normalized at the real screen dims so proposals share the reference space."""
+def make_propose_batch(providers: dict[str, SingleModelProvider], loop, sw: int, sh: int,
+                       timeout: float, verbose: bool = True):
+    """Build a ``propose_batch(arms, messages) -> {arm: Proposal}`` seam that
+    queries all arms **concurrently** with a per-request timeout, so one slow
+    (think) arm can't stall the others and each step costs ~max(arm latency)
+    instead of the sum. Coordinates are normalized at the real screen dims so
+    proposals share the reference space."""
     to_mg = make_to_mobilegym()
 
-    def propose(arm: str, messages: list[dict[str, Any]]) -> Proposal:
+    async def _one(arm: str, messages: list[dict[str, Any]]) -> Proposal:
         provider = providers[arm]
         try:
-            resp = loop.run_until_complete(provider.chat(messages))
-        except Exception as exc:  # network / timeout / API error
+            resp = await asyncio.wait_for(provider.chat(messages), timeout)
+        except asyncio.TimeoutError:
+            return Proposal(arm, None, error=f"timeout>{timeout:.0f}s", latency_s=timeout)
+        except Exception as exc:
             return Proposal(arm, None, error=f"chat_error: {exc}")
         raw = _extract_action_dict(resp.content, resp.tool_calls)
         usage = resp.usage or {}
@@ -156,16 +162,29 @@ def make_propose(providers: dict[str, SingleModelProvider], loop, sw: int, sh: i
         return Proposal(arm, action, raw_action=raw, prompt_tokens=pt,
                         completion_tokens=ct, latency_s=resp.latency_s)
 
-    return propose
+    def propose_batch(arms: list[str], messages: list[dict[str, Any]]) -> dict[str, Proposal]:
+        async def gather_all():
+            return await asyncio.gather(*[_one(a, messages) for a in arms])
+        results: list[Proposal] = loop.run_until_complete(gather_all())
+        if verbose:
+            parts = []
+            for p in results:
+                tag = (p.action.action_type.value if p.action is not None else (p.error or "err"))
+                parts.append(f"{p.arm}:{tag}/{p.latency_s:.0f}s")
+            print("    " + " | ".join(parts), flush=True)
+        return {p.arm: p for p in results}
+
+    return propose_batch
 
 
-def make_summarize(provider: SingleModelProvider, loop):
-    """Summary-update seam via s1_fast@temp0, parsing the JSON reply to a dict."""
+def make_summarize(provider: SingleModelProvider, loop, timeout: float):
+    """Summary-update seam via s1_fast@temp0 (with a per-request timeout),
+    parsing the JSON reply to a dict."""
     import json_repair
 
     def summarize(messages: list[dict[str, Any]]) -> dict[str, Any]:
         try:
-            resp = loop.run_until_complete(provider.chat(messages))
+            resp = loop.run_until_complete(asyncio.wait_for(provider.chat(messages), timeout))
         except Exception:
             return {}
         s = resp.content or ""
@@ -317,11 +336,12 @@ def run(args: argparse.Namespace) -> None:
             if not ref.steps:
                 continue
             sw, sh = screenshot_dims(ref.steps[0].screenshot_path)
-            propose = make_propose(providers, loop, sw, sh)
-            summarize = make_summarize(summarizer_provider, loop)
+            propose_batch = make_propose_batch(providers, loop, sw, sh, args.req_timeout)
+            summarize = make_summarize(summarizer_provider, loop, args.req_timeout)
+            print(f"[{n_ref}] {tid} ref={ref_arm.arm} steps={len(ref)} — probing...", flush=True)
             labels = probe_trajectory(
                 ref, arms,
-                propose=propose, summarize=summarize,
+                propose_batch=propose_batch, summarize=summarize,
                 load_screenshot=load_screenshot_data_url,
                 to_mobilegym=make_to_mobilegym(),
                 policy=MOBILEGYM_POLICY, tau=args.tau,
@@ -367,6 +387,8 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--tau", type=int, default=40)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--req-timeout", type=float, default=180.0,
+                    help="per-arm request timeout in seconds (default 180)")
     ap.add_argument("--no-log-prompts", dest="log_prompts", action="store_false",
                     help="do NOT store full prompt text per step (default: store it for audit)")
     ap.add_argument("--quiet", dest="debug", action="store_false",
