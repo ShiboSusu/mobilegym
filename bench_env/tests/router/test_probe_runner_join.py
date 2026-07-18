@@ -27,10 +27,12 @@ def test_safe_name_matches_recorder_slug():
     assert len(_safe_name("字" * 100)) == 60
 
 
-def test_instruction_candidates_various_shapes():
+def test_instruction_candidates_prioritizes_task_name_over_objective():
+    # objective is a category token (operate/query) and must be ignored
+    assert _instruction_candidates({"task_name": "关注UP主", "objective": "operate"}) == ["关注UP主"]
+    assert _instruction_candidates({"objective": "operate"}) == []      # category alone -> no candidate
     assert _instruction_candidates({"instruction": "hi"}) == ["hi"]
-    assert _instruction_candidates({"objective": "go"}) == ["go"]
-    assert _instruction_candidates({"task": {"instruction": "deep"}}) == ["deep"]
+    assert _instruction_candidates({"task": {"task_name": "deep"}}) == ["deep"]
     assert _instruction_candidates({"is_success": True}) == []
 
 

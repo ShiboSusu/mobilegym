@@ -201,16 +201,18 @@ def _safe_name(task: str) -> str:
 
 
 def _instruction_candidates(row: dict[str, Any]) -> list[str]:
-    """Every plausible instruction string on a results row (the traj dir slug is
-    derived from the instruction the agent received)."""
+    """Every plausible instruction string on a results row, most-authoritative
+    first. The traj dir slug is derived from the Chinese ``task_name`` (the
+    instruction the agent received) — NOT ``objective``, which is a category
+    token like ``operate`` / ``query`` and must never be used for the slug."""
     out: list[str] = []
-    for k in ("instruction", "objective", "task", "goal", "query", "prompt",
-              "task_instruction", "description", "task_desc"):
+    for k in ("task_name", "instruction", "task_instruction", "task", "goal",
+              "prompt", "description", "task_desc"):
         v = row.get(k)
         if isinstance(v, str) and v.strip():
             out.append(v)
         elif isinstance(v, dict):
-            for kk in ("instruction", "objective", "text", "prompt", "desc"):
+            for kk in ("task_name", "instruction", "text", "prompt", "desc"):
                 vv = v.get(kk)
                 if isinstance(vv, str) and vv.strip():
                     out.append(vv)
@@ -367,8 +369,9 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--no-log-prompts", dest="log_prompts", action="store_false",
                     help="do NOT store full prompt text per step (default: store it for audit)")
-    ap.add_argument("--debug", action="store_true", help="print join diagnostics for unmatched tasks")
-    ap.set_defaults(log_prompts=True)
+    ap.add_argument("--quiet", dest="debug", action="store_false",
+                    help="suppress join diagnostics (default: print them)")
+    ap.set_defaults(log_prompts=True, debug=True)
     run(ap.parse_args())
 
 
