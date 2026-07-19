@@ -384,6 +384,9 @@ def run(args: argparse.Namespace) -> None:
     task_ids = sorted(manifest)
     if args.limit:
         task_ids = task_ids[: args.limit]
+    if args.num_shards > 1:
+        task_ids = task_ids[args.shard :: args.num_shards]
+        print(f"[shard {args.shard}/{args.num_shards}] {len(task_ids)} task_ids", flush=True)
 
     n_ref = n_none = 0
     with open(args.out, "w", encoding="utf-8") as out:
@@ -450,6 +453,8 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--tau", type=int, default=40)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--shard", type=int, default=0, help="this shard index (0-based)")
+    ap.add_argument("--num-shards", type=int, default=1, help="total shards (process task_ids[shard::num_shards])")
     ap.add_argument("--req-timeout", type=float, default=180.0,
                     help="per-arm request timeout in seconds (default 180)")
     ap.add_argument("--no-log-prompts", dest="log_prompts", action="store_false",
