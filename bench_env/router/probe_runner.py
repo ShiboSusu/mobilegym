@@ -43,7 +43,6 @@ from pathlib import Path
 from typing import Any
 
 from bench_env.agent.guiclaw_action_map import guiclaw_to_mobilegym
-from bench_env.agent.guiclaw_agent import MOBILEGYM_POLICY
 from bench_env.agent.guiclaw_providers import SingleModelProvider
 from bench_env.router import ARM_COST_ORDER
 from bench_env.router.compact_prompt import RollingSummary
@@ -98,8 +97,9 @@ def screenshot_dims(path: str) -> tuple[int, int]:
 
 
 def make_to_mobilegym():
-    """Return a ``to_mobilegym(action_dict, w, h)`` using guiclaw's own parser,
-    so reference + proposals normalize identically to a real episode."""
+    """Return a ``to_mobilegym(action_dict, w, h)`` for the REFERENCE action
+    (already guiclaw-native vocab) using guiclaw's own parser, so reference +
+    proposals normalize identically to a real episode."""
     from guiclaw.action import parse_action
 
     def to_mg(action_dict: dict[str, Any], w: int | None, h: int | None):
@@ -109,35 +109,99 @@ def make_to_mobilegym():
     return to_mg
 
 
-def _extract_action_dict(content: str, tool_calls: Any) -> dict[str, Any]:
-    """Recover an action dict from a model response: prefer a tool call, else
-    the first JSON object embedded in the text."""
-    if tool_calls:
-        tc = tool_calls[0]
-        args = getattr(tc, "arguments", None)
-        if isinstance(args, dict):
-            # tool name may carry the action_type when arguments omit it
-            args.setdefault("action_type", getattr(tc, "name", None))
-            return args
-    import json_repair
-    s = content or ""
-    start = s.find("{")
-    end = s.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        obj = json_repair.loads(s[start : end + 1])
-        if isinstance(obj, dict):
-            return obj
-    return {}
+# --- guiclaw general_e2e prompt + response parsing (match the real episode) ---
+
+def e2e_scale_factor(model_name: str, sw: int, sh: int):
+    """The coordinate scale guiclaw's general_e2e uses for this model (qwen ->
+    1000 normalized; claude -> image size). Must match what generated the
+    reference so proposals live in the same coordinate space."""
+    try:
+        from guiclaw.agents.profiles import general_e2e_scale_factor
+        return general_e2e_scale_factor(model_name, sw, sh)
+    except Exception:
+        try:
+            from guiclaw.agent import general_e2e_scale_factor
+            return general_e2e_scale_factor(model_name, sw, sh)
+        except Exception:
+            return 1000
+
+
+def build_e2e_system_prompt(scale_factor) -> str:
+    """Render guiclaw's general_e2e system prompt (the action framework +
+    Thought/Action output contract) so probed arms emit coordinate actions
+    exactly as when the reference was generated. Only the *history* is replaced
+    by our compact summary; this action-space section is reused verbatim."""
+    from guiclaw.agents.implementations.general_e2e_agent import GENERAL_E2E_PROMPT_TEMPLATE
+    return GENERAL_E2E_PROMPT_TEMPLATE.render(tools="", scale_factor=scale_factor)
+
+
+# general_e2e JSONAction vocab -> guiclaw.action vocab (what the reference uses)
+_E2E_TO_GC = {
+    "click": "tap", "tap": "tap", "double_tap": "double_tap", "long_press": "long_press",
+    "drag": "drag", "scroll": "scroll", "input_text": "input_text", "type": "input_text",
+    "navigate_back": "back", "navigate_home": "home", "keyboard_enter": "enter",
+    "wait": "wait", "open_app": "open_app", "answer": "done", "status": "done",
+    "ask_user": "request_intervention", "app_switch": "app_switch",
+}
+
+
+def _e2e_dict_to_gc_dict(e2e: dict[str, Any]) -> dict[str, Any]:
+    """Translate a general_e2e action dict (absolute coords from
+    parse_response_to_action) into a guiclaw.action-vocab dict."""
+    at = str(e2e.get("action_type", "")).lower()
+    gc_at = _E2E_TO_GC.get(at, at)
+    d: dict[str, Any] = {"action_type": gc_at}
+    if gc_at in ("tap", "double_tap", "long_press"):
+        d["x"], d["y"] = e2e.get("x"), e2e.get("y")
+    elif gc_at == "drag":
+        d["x"], d["y"] = e2e.get("start_x", e2e.get("x")), e2e.get("start_y", e2e.get("y"))
+        d["x2"], d["y2"] = e2e.get("end_x", e2e.get("x2")), e2e.get("end_y", e2e.get("y2"))
+    elif gc_at == "scroll":
+        d["text"] = e2e.get("direction") or e2e.get("text")
+    elif gc_at == "input_text":
+        d["text"] = e2e.get("text", "")
+    elif gc_at == "open_app":
+        d["text"] = e2e.get("text") or (e2e.get("params") or {}).get("app_name")
+    elif gc_at == "done":
+        gs = str(e2e.get("goal_status") or e2e.get("status") or "").lower()
+        if at == "answer":
+            d["text"] = e2e.get("text", "")
+        elif gs in ("infeasible", "impossible", "fail", "failed"):
+            d["status"] = "infeasible"
+        # else complete -> bare done
+    elif gc_at == "request_intervention":
+        d["text"] = e2e.get("text", "")
+    return d
+
+
+def make_parse_proposal(sw: int, sh: int, scale_factor):
+    """Return ``parse(content) -> (Action, gc_dict)`` mapping a model's
+    Thought/Action response to a normalized MobileGym action, via guiclaw's own
+    general_e2e parser + coordinate scaling, then guiclaw_to_mobilegym."""
+    from guiclaw.agents.implementations.general_e2e_agent import (
+        parse_action as e2e_parse_action,
+        parse_response_to_action,
+    )
+    from guiclaw.action import parse_action as gc_parse_action
+
+    def parse(content: str):
+        _thought, action_str = e2e_parse_action(content)        # split Thought/Action
+        e2e = parse_response_to_action(action_str, sw, sh, scale_factor)  # -> absolute coords
+        gc_dict = _e2e_dict_to_gc_dict(e2e)
+        gc = gc_parse_action(gc_dict)
+        return guiclaw_to_mobilegym(gc, screen_width=sw, screen_height=sh), gc_dict
+
+    return parse
 
 
 def make_propose_batch(providers: dict[str, SingleModelProvider], loop, sw: int, sh: int,
-                       timeout: float, verbose: bool = True):
+                       timeout: float, scale_factor, verbose: bool = True):
     """Build a ``propose_batch(arms, messages) -> {arm: Proposal}`` seam that
     queries all arms **concurrently** with a per-request timeout, so one slow
     (think) arm can't stall the others and each step costs ~max(arm latency)
-    instead of the sum. Coordinates are normalized at the real screen dims so
-    proposals share the reference space."""
-    to_mg = make_to_mobilegym()
+    instead of the sum. Responses are parsed via guiclaw's general_e2e parser at
+    the real screen dims so proposals share the reference coordinate space."""
+    parse = make_parse_proposal(sw, sh, scale_factor)
 
     async def _one(arm: str, messages: list[dict[str, Any]]) -> Proposal:
         provider = providers[arm]
@@ -147,19 +211,16 @@ def make_propose_batch(providers: dict[str, SingleModelProvider], loop, sw: int,
             return Proposal(arm, None, error=f"timeout>{timeout:.0f}s", latency_s=timeout)
         except Exception as exc:
             return Proposal(arm, None, error=f"chat_error: {exc}")
-        raw = _extract_action_dict(resp.content, resp.tool_calls)
         usage = resp.usage or {}
         pt = int(usage.get("prompt_tokens", 0) or 0)
         ct = int(usage.get("completion_tokens", 0) or 0)
-        if not raw:
-            return Proposal(arm, None, raw_action={}, prompt_tokens=pt, completion_tokens=ct,
-                            latency_s=resp.latency_s, error="unparseable_action")
         try:
-            action = to_mg(raw, sw, sh)
+            action, gc_dict = parse(resp.content or "")
         except Exception as exc:
-            return Proposal(arm, None, raw_action=raw, prompt_tokens=pt, completion_tokens=ct,
-                            latency_s=resp.latency_s, error=f"map_error: {exc}")
-        return Proposal(arm, action, raw_action=raw, prompt_tokens=pt,
+            return Proposal(arm, None, raw_action={"content": (resp.content or "")[:200]},
+                            prompt_tokens=pt, completion_tokens=ct,
+                            latency_s=resp.latency_s, error=f"parse_error: {exc}")
+        return Proposal(arm, action, raw_action=gc_dict, prompt_tokens=pt,
                         completion_tokens=ct, latency_s=resp.latency_s)
 
     def propose_batch(arms: list[str], messages: list[dict[str, Any]]) -> dict[str, Proposal]:
@@ -336,15 +397,17 @@ def run(args: argparse.Namespace) -> None:
             if not ref.steps:
                 continue
             sw, sh = screenshot_dims(ref.steps[0].screenshot_path)
-            propose_batch = make_propose_batch(providers, loop, sw, sh, args.req_timeout)
+            sf = e2e_scale_factor(providers["s2_fast"]._model, sw, sh)
+            system_prompt = build_e2e_system_prompt(sf)
+            propose_batch = make_propose_batch(providers, loop, sw, sh, args.req_timeout, sf)
             summarize = make_summarize(summarizer_provider, loop, args.req_timeout)
-            print(f"[{n_ref}] {tid} ref={ref_arm.arm} steps={len(ref)} — probing...", flush=True)
+            print(f"[{n_ref}] {tid} ref={ref_arm.arm} steps={len(ref)} dims={sw}x{sh} sf={sf} — probing...", flush=True)
             labels = probe_trajectory(
                 ref, arms,
                 propose_batch=propose_batch, summarize=summarize,
                 load_screenshot=load_screenshot_data_url,
                 to_mobilegym=make_to_mobilegym(),
-                policy=MOBILEGYM_POLICY, tau=args.tau,
+                policy=system_prompt, tau=args.tau,
                 screen_wh=(sw, sh),
             )
             record = {
